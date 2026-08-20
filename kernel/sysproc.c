@@ -77,10 +77,44 @@ sys_sleep(void)
 
 
 #ifdef LAB_PGTBL
-int
+uint64
 sys_pgaccess(void)
 {
-  // lab pgtbl: your code here.
+  uint64 start;
+  int npages;
+  uint64 user_mask;
+  uint mask = 0;
+  struct proc *p = myproc();
+
+  argaddr(0, &start);
+  argint(1, &npages);
+  argaddr(2, &user_mask);
+
+  // We use a 32-bit bitmask.
+  if(npages < 0 || npages > 32)
+    return -1;
+
+  for(int i = 0; i < npages; i++){
+    pte_t *pte = walk(p->pagetable, start + (uint64)i * PGSIZE, 0);
+
+    if(pte == 0 || (*pte & PTE_V) == 0)
+      return -1;
+
+    if(*pte & PTE_A){
+      mask |= (1U << i);
+
+      // Clear the accessed bit so that the next pgaccess()
+      // reports only accesses since this call.
+      *pte &= ~PTE_A;
+    }
+  }
+
+  if(copyout(p->pagetable,
+             user_mask,
+             (char *)&mask,
+             sizeof(mask)) < 0)
+    return -1;
+
   return 0;
 }
 #endif
