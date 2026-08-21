@@ -1,0 +1,19 @@
+1. Function arguments are passed in registers a0-a7.
+   In the call to printf in main, the value 13 is stored in register a2.
+
+2. There is no actual call to f or g in main because the compiler inlined both functions.
+   The expression f(8)+1 is computed directly as 12 and stored in a1.
+
+3. printf is located at address 0x628.
+
+4. The value in register ra just after the jalr to printf is 0x38.
+
+5. The output is:
+   He110 World
+
+   On a big-endian machine, i should be set to 0x726c6400
+   to produce the same string. 57616 does not need to change.
+
+6. The value printed after y= is an unpredictable value.
+   printf expects another integer argument, but none was supplied, so it reads
+   whatever value happens to be in the corresponding argument register.
