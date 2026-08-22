@@ -1,0 +1,14 @@
+When two threads call put() concurrently for keys that hash to the same
+bucket, both threads may read the same old value of table[i].
+
+For example, suppose table[i] initially points to entry A. Thread 1 creates
+entry B and sets B->next = A. At the same time, thread 2 creates entry C
+and sets C->next = A. If thread 1 then sets table[i] = B, and thread 2
+subsequently sets table[i] = C, the update made by thread 1 is overwritten.
+
+As a result, entry B becomes unreachable from the hash table, so its key
+is reported as missing.
+
+I fixed the race by using one mutex for each hash bucket. Operations on the
+same bucket are serialized, while operations on different buckets can still
+execute in parallel.
