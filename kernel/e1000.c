@@ -95,26 +95,74 @@ e1000_init(uint32 *xregs)
 int
 e1000_transmit(struct mbuf *m)
 {
-  //
-  // Your code here.
-  //
-  // the mbuf contains an ethernet frame; program it into
-  // the TX descriptor ring so that the e1000 sends it. Stash
-  // a pointer so that it can be freed after sending.
-  //
-  
+  acquire(&e1000_lock);
+
+  uint32 i = regs[E1000_TDT];
+
+  if((tx_ring[i].status & E1000_TXD_STAT_DD) == 0){
+    release(&e1000_lock);
+    return -1;
+  }
+
+  if(tx_mbufs[i] != 0){
+    mbuffree(tx_mbufs[i]);
+    tx_mbufs[i] = 0;
+  }
+
+  tx_ring[i].addr = (uint64)m->head;
+  tx_ring[i].length = m->len;
+  tx_ring[i].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+
+  tx_mbufs[i] = m;
+
+  regs[E1000_TDT] = (i + 1) % TX_RING_SIZE;
+
+  release(&e1000_lock);
+
   return 0;
 }
 
 static void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
-  // Check for packets that have arrived from the e1000
-  // Create and deliver an mbuf for each packet (using net_rx()).
-  //
+  acquire(&e1000_lock);
+
+  while(1){
+    uint32 i = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+
+    // DD 没有置位，说明这个位置还没有新数据包
+    if((rx_ring[i].status & E1000_RXD_STAT_DD) == 0)
+      break;
+
+    // E1000 已经把收到的数据放进这个 mbuf
+    struct mbuf *m = rx_mbufs[i];
+
+    // descriptor 里记录了实际收到的数据长度
+    m->len = rx_ring[i].length;
+
+    // 给这个 RX descriptor 准备一个新的 mbuf
+    struct mbuf *newm = mbufalloc(0);
+    if(newm == 0)
+      panic("e1000_recv");
+
+    rx_mbufs[i] = newm;
+    rx_ring[i].addr = (uint64)newm->head;
+
+    // 清除状态位，让 E1000 以后可以重新使用
+    rx_ring[i].status = 0;
+
+    // 告诉网卡：这个 descriptor 已经被处理完
+    regs[E1000_RDT] = i;
+
+    release(&e1000_lock);
+
+    // 把收到的数据包交给网络协议栈
+    net_rx(m);
+
+    acquire(&e1000_lock);
+  }
+
+  release(&e1000_lock);
 }
 
 void
