@@ -120,6 +120,10 @@ found:
   p->pid = allocpid();
   p->state = USED;
 
+  for(int i = 0; i < NVMA; i++){
+    p->vmas[i].used = 0;
+  }
+
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -299,6 +303,18 @@ fork(void)
   for(i = 0; i < NOFILE; i++)
     if(p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
+
+  // Copy mmap regions.
+  for(i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      np->vmas[i] = p->vmas[i];
+
+      if(np->vmas[i].file)
+        np->vmas[i].file = filedup(p->vmas[i].file);
+    }
+  }
+
+
   np->cwd = idup(p->cwd);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
@@ -343,6 +359,15 @@ exit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  // Unmap all mmap regions before destroying the page table.
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used){
+      munmap_region(p,
+                  p->vmas[i].addr,
+                  p->vmas[i].length);
+    }
+  }
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){

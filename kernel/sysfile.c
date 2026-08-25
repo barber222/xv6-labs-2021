@@ -15,6 +15,7 @@
 #include "sleeplock.h"
 #include "file.h"
 #include "fcntl.h"
+#include "memlayout.h"
 
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
@@ -483,4 +484,236 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+static int
+vma_writeback(struct vma *v, uint64 va, uint64 pa, uint64 n)
+{
+  uint64 off = v->offset + (va - v->addr);
+
+  // 和 filewrite() 一样，避免一次事务写太多块。
+  int max = ((MAXOPBLOCKS - 1 - 1 - 2) / 2) * BSIZE;
+
+  uint64 done = 0;
+
+  while(done < n){
+    int n1 = n - done;
+    if(n1 > max)
+      n1 = max;
+
+    begin_op();
+
+    ilock(v->file->ip);
+    int r = writei(v->file->ip,
+                   0,
+                   pa + done,
+                   off + done,
+                   n1);
+    iunlock(v->file->ip);
+
+    end_op();
+
+    if(r != n1)
+      return -1;
+
+    done += r;
+  }
+
+  return 0;
+}
+
+int
+munmap_region(struct proc *p, uint64 addr, uint64 length)
+{
+  if(length == 0)
+    return -1;
+
+  struct vma *v = 0;
+
+  // 找到 addr 所在的 VMA。
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used &&
+       addr >= p->vmas[i].addr &&
+       addr < p->vmas[i].addr + p->vmas[i].length){
+      v = &p->vmas[i];
+      break;
+    }
+  }
+
+  if(v == 0)
+    return -1;
+
+  uint64 vend = v->addr + v->length;
+
+  if(addr + length > vend)
+    return -1;
+
+  /*
+   * 本实验保证：
+   * munmap 只删除 VMA 的开头、结尾或整个 VMA，
+   * 不会从中间挖洞。
+   */
+  if(addr != v->addr && addr + length != vend)
+    return -1;
+
+  uint64 start = PGROUNDDOWN(addr);
+  uint64 end = PGROUNDUP(addr + length);
+
+  for(uint64 a = start; a < end; a += PGSIZE){
+    /*
+     * mmap 是 lazy 的，所以这一页可能从来没有发生过
+     * page fault，也就根本没有 PTE。
+     *
+     * 不能直接 uvmunmap，否则它可能 panic。
+     */
+    uint64 pa = walkaddr(p->pagetable, a);
+
+    if(pa == 0)
+      continue;
+
+    /*
+     * MAP_SHARED 且可写时写回。
+     * mmaptest 不要求检查 dirty bit，所以只要该页存在，
+     * 就可以直接写回。
+     */
+    if(v->flags == MAP_SHARED && (v->prot & PROT_WRITE)){
+      uint64 n = PGSIZE;
+
+      if(a + n > vend)
+        n = vend - a;
+
+      if(vma_writeback(v, a, pa, n) < 0)
+        return -1;
+    }
+
+    uvmunmap(p->pagetable, a, 1, 1);
+  }
+
+  // 整个 VMA 被删除。
+  if(addr == v->addr && length == v->length){
+    fileclose(v->file);
+
+    v->used = 0;
+    v->addr = 0;
+    v->length = 0;
+    v->prot = 0;
+    v->flags = 0;
+    v->file = 0;
+    v->offset = 0;
+
+  // 删除 VMA 的开头。
+  } else if(addr == v->addr){
+    v->addr += length;
+    v->offset += length;
+    v->length -= length;
+
+  // 删除 VMA 的结尾。
+  } else {
+    v->length = addr - v->addr;
+  }
+
+  return 0;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int length;
+
+  if(argaddr(0, &addr) < 0 ||
+     argint(1, &length) < 0)
+    return -1;
+
+  if(length <= 0)
+    return -1;
+
+  return munmap_region(myproc(), addr, length);
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int length;
+  int prot;
+  int flags;
+  int fd;
+  int offset;
+  struct file *f;
+  struct proc *p = myproc();
+
+  if(argaddr(0, &addr) < 0 ||
+     argint(1, &length) < 0 ||
+     argint(2, &prot) < 0 ||
+     argint(3, &flags) < 0 ||
+     argfd(4, &fd, &f) < 0 ||
+     argint(5, &offset) < 0)
+    return -1;
+
+  // 本实验规定 addr 和 offset 都是 0
+  if(addr != 0 || offset != 0 || length <= 0)
+    return -1;
+
+  if(f->type != FD_INODE)
+    return -1;
+
+  if(flags != MAP_SHARED && flags != MAP_PRIVATE)
+    return -1;
+
+  // 至少必须能从文件读取内容
+  if(!f->readable)
+    return -1;
+
+  // MAP_SHARED + 写映射需要底层文件本身可写
+  if((flags == MAP_SHARED) &&
+     (prot & PROT_WRITE) &&
+     !f->writable)
+    return -1;
+
+  // 找空闲 VMA
+  int index = -1;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used == 0){
+      index = i;
+      break;
+    }
+  }
+
+  if(index < 0)
+    return -1;
+
+  /*
+   * mmap 区域放在用户地址空间高端，
+   * TRAMPOLINE 和 TRAPFRAME 的下面。
+   */
+  uint64 end = TRAPFRAME;
+
+  for(int i = 0; i < NVMA; i++){
+    if(p->vmas[i].used && p->vmas[i].addr < end)
+      end = p->vmas[i].addr;
+  }
+
+  uint64 maplen = PGROUNDUP(length);
+
+  if(end < maplen)
+    return -1;
+
+  uint64 mapaddr = PGROUNDDOWN(end - maplen);
+
+  // 防止 mmap 区域撞到普通 heap
+  if(mapaddr <= p->sz)
+    return -1;
+
+  struct vma *v = &p->vmas[index];
+
+  v->used = 1;
+  v->addr = mapaddr;
+  v->length = length;
+  v->prot = prot;
+  v->flags = flags;
+  v->file = filedup(f);
+  v->offset = offset;
+
+  return mapaddr;
 }

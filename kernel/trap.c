@@ -5,6 +5,10 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "sleeplock.h"
+#include "fs.h"
+#include "file.h"
+#include "fcntl.h"
 
 struct spinlock tickslock;
 uint ticks;
@@ -33,6 +37,7 @@ trapinithart(void)
 // handle an interrupt, exception, or system call from user space.
 // called from trampoline.S
 //
+
 void
 usertrap(void)
 {
@@ -41,42 +46,121 @@ usertrap(void)
   if((r_sstatus() & SSTATUS_SPP) != 0)
     panic("usertrap: not from user mode");
 
-  // send interrupts and exceptions to kerneltrap(),
+  // Send interrupts and exceptions to kerneltrap(),
   // since we're now in the kernel.
   w_stvec((uint64)kernelvec);
 
   struct proc *p = myproc();
-  
-  // save user program counter.
+
+  // Save user program counter.
   p->trapframe->epc = r_sepc();
-  
+
   if(r_scause() == 8){
-    // system call
+    // System call.
 
     if(p->killed)
       exit(-1);
 
-    // sepc points to the ecall instruction,
-    // but we want to return to the next instruction.
+    // ecall is 4 bytes.
     p->trapframe->epc += 4;
 
-    // an interrupt will change sstatus &c registers,
-    // so don't enable until done with those registers.
     intr_on();
 
     syscall();
+
+  } else if(r_scause() == 13 || r_scause() == 15){
+    // mmap load/store page fault.
+
+    uint64 va = r_stval();
+    struct vma *v = 0;
+
+    // Find the VMA containing the faulting address.
+    for(int i = 0; i < NVMA; i++){
+      if(p->vmas[i].used &&
+         va >= p->vmas[i].addr &&
+         va < p->vmas[i].addr + p->vmas[i].length){
+        v = &p->vmas[i];
+        break;
+      }
+    }
+
+    if(v == 0){
+      // Not an mmap region.
+      p->killed = 1;
+
+    } else if(r_scause() == 13 && !(v->prot & PROT_READ)){
+      // Tried to read from a non-readable mapping.
+      p->killed = 1;
+
+    } else if(r_scause() == 15 && !(v->prot & PROT_WRITE)){
+      // Tried to write to a non-writable mapping.
+      p->killed = 1;
+
+    } else {
+      uint64 a = PGROUNDDOWN(va);
+      char *mem = kalloc();
+
+      if(mem == 0){
+        p->killed = 1;
+      } else {
+        memset(mem, 0, PGSIZE);
+
+        uint64 off = v->offset + (a - v->addr);
+
+        // The last page of a VMA may contain less than one page.
+        uint64 remain = v->length - (a - v->addr);
+        uint nread = PGSIZE;
+        if(remain < PGSIZE)
+          nread = remain;
+
+        ilock(v->file->ip);
+        int n = readi(v->file->ip, 0,
+                      (uint64)mem,
+                      off,
+                      nread);
+        iunlock(v->file->ip);
+
+        if(n < 0){
+          kfree(mem);
+          p->killed = 1;
+        } else {
+          int perm = PTE_U;
+
+          if(v->prot & PROT_READ)
+            perm |= PTE_R;
+
+          // RISC-V does not permit W=1,R=0 leaf PTEs,
+          // so writable pages get both R and W.
+          if(v->prot & PROT_WRITE)
+            perm |= PTE_R | PTE_W;
+
+          if(mappages(p->pagetable,
+                      a,
+                      PGSIZE,
+                      (uint64)mem,
+                      perm) != 0){
+            kfree(mem);
+            p->killed = 1;
+          }
+        }
+      }
+    }
+
   } else if((which_dev = devintr()) != 0){
     // ok
+
   } else {
-    printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
-    printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
+    printf("usertrap(): unexpected scause %p pid=%d\n",
+           r_scause(), p->pid);
+    printf("            sepc=%p stval=%p\n",
+           r_sepc(), r_stval());
     p->killed = 1;
   }
 
   if(p->killed)
     exit(-1);
 
-  // give up the CPU if this is a timer interrupt.
+  // Give up the CPU if this is a timer interrupt.
   if(which_dev == 2)
     yield();
 

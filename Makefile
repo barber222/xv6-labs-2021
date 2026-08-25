@@ -236,6 +236,11 @@ UPROGS += \
 	$U/_pgtbltest
 endif
 
+ifeq ($(LAB),mmap)
+UPROGS += \
+	$U/_mmaptest
+endif
+
 ifeq ($(LAB),lock)
 UPROGS += \
 	$U/_kalloctest\
